@@ -1,0 +1,19 @@
+[Unit]
+Description=Dividend Swarm Bot & Dashboard
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+# Asumiendo que el proyecto está en /home/pi/bot212
+WorkingDirectory=/home/pi/bot212
+# Ruta al ejecutable de Python del entorno virtual (VENV)
+ExecStart=/home/pi/bot212/venv/bin/python main.py
+Restart=always
+RestartSec=10
+User=pi
+# Para permitir que Pygame abra la pantalla si hay un entorno gráfico o framebuffer
+Environment=DISPLAY=:0
+Environment=PYTHONUNBUFFERED=1
+
+[Install]
+WantedBy=multi-user.target

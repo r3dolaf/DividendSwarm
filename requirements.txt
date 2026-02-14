@@ -1,0 +1,8 @@
+python-telegram-bot[job-queue]
+pandas
+yfinance
+pygame
+pytz
+psutil
+beautifulsoup4
+textblob
