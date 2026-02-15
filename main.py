@@ -138,11 +138,26 @@ def main():
                 running = False
         
         with data_lock:
+            # 1. Timeout de Proyección (120 segundos)
+            proj = shared_data.get('projection')
+            if proj and proj.get('active'):
+                if time.time() - proj.get('start_ts', 0) > 120:
+                    print("⏰ Timeout de proyección alcanzado. Volviendo a tiempo real.")
+                    shared_data['projection']['active'] = False
+            
             data_to_draw = shared_data.copy()
             
-        clicked_ticker = draw_dashboard(screen, data_to_draw, event_list=events)
+        # 2. Dibujar y capturar eventos
+        result = draw_dashboard(screen, data_to_draw, event_list=events)
         
-        if clicked_ticker:
+        # El resultado puede ser un ticker (para Telegram) o una señal de reset
+        if result == "__RESET_PROJ__":
+            print("🔄 Reset manual: Desactivando proyección.")
+            with data_lock:
+                if 'projection' in shared_data:
+                    shared_data['projection']['active'] = False
+        elif result:
+            clicked_ticker = result
             print(f"Interact: Click en {clicked_ticker}")
             threading.Thread(target=lambda: asyncio.run(telegram_bot.send_agent_details(clicked_ticker))).start()
         

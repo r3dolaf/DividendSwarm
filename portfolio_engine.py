@@ -114,6 +114,12 @@ def get_portfolio_summary():
                 
                 # Dividendo
                 div_yield = info.get('dividendYield', 0)
+                # Normalización: yfinance a veces devuelve 1.46 para 1.46%, otras veces 0.0146.
+                # Umbral 0.15 (15%) es seguro: nadie rinde > 15% legítimamente sin ser una trampa.
+                # Si viene > 0.15 (ej: 0.41 de Apple), asumimos que es porcentaje y dividimos.
+                if div_yield and div_yield > 0.15: 
+                    div_yield /= 100.0
+
                 div_rate_orig = info.get('dividendRate', 0)
                 if div_rate_orig == 0 and div_yield and raw_price:
                     div_rate_orig = raw_price * div_yield
@@ -126,6 +132,11 @@ def get_portfolio_summary():
                 else:
                     div_rate_eur = 0
                 
+                # Normalización 5y Avg Yield
+                avg_5y = info.get('fiveYearAvgDividendYield')
+                if avg_5y and avg_5y > 0.15:
+                    avg_5y /= 100.0
+
                 # Auditoría de Liquidez
                 fcf_consecutive_neg = False
                 fcf_covers_div = True
@@ -158,7 +169,7 @@ def get_portfolio_summary():
                         'sector': info.get('sector', 'Unknown'),
                         'payoutRatio': info.get('payoutRatio', 0),
                         'dividendYield': div_yield,
-                        'fiveYearAvgDividendYield': info.get('fiveYearAvgDividendYield'),
+                        'fiveYearAvgDividendYield': avg_5y,
                         'dividendGrowth': info.get('dividendGrowth', 0.01),
                         'epsTrailing': info.get('trailingEps', 1.0),
                         'ttmDividend': (info.get('trailingAnnualDividendRate') or 0) * fx,
@@ -166,7 +177,10 @@ def get_portfolio_summary():
                         'fcf_value': fcf_value_orig,
                         'fcf_warning': fcf_consecutive_neg,
                         'fcf_covers_div': fcf_covers_div,
-                        'dividendRate': div_rate_eur
+                        'dividendRate': div_rate_eur,
+                        'exDividendDate': info.get('exDividendDate'),
+                        'dividendDate': info.get('dividendDate'),
+                        'lastDividendValueEUR': (info.get('lastDividendValue') or 0) * fx
                     }
                 })
             except Exception as e:
@@ -217,6 +231,12 @@ def init_db():
         CREATE TABLE IF NOT EXISTS expenses (
             name TEXT PRIMARY KEY,
             amount REAL
+        )
+    ''')
+    cursor.execute('''
+        CREATE TABLE IF NOT EXISTS settings (
+            key TEXT PRIMARY KEY,
+            value TEXT
         )
     ''')
     conn.commit()
@@ -422,7 +442,11 @@ def calculate_projection(current_summary, years=10, stress_mode=False):
             
             # Base DGR: Menor Yield -> Mayor Crecimiento potencial
             # Ej: Yield 1% -> DGR 10%, Yield 5% -> DGR 3%
-            estimated_dgr = max(0.02, 0.12 - (div_yield * 1.5))
+            # Aseguramos que div_yield sea decimal para el cálculo
+            d_y_sim = div_yield
+            if d_y_sim > 0.15: d_y_sim /= 100.0
+            
+            estimated_dgr = max(0.02, 0.12 - (d_y_sim * 1.5))
             
             # Ajustes Sectoriales
             if 'Technology' in sector: estimated_dgr += 0.02
@@ -453,8 +477,11 @@ def calculate_projection(current_summary, years=10, stress_mode=False):
             info['payoutRatio'] = payout
             
             # Calcular nuevo income
-            # Div Rate = Price * Yield
-            new_div_rate = p['current_price'] * div_yield
+            # Div Rate = Price * Yield (Aseguramos yield decimal)
+            d_y_calc = div_yield
+            if d_y_calc > 0.5: d_y_calc /= 100.0
+            
+            new_div_rate = p['current_price'] * d_y_calc
             
             income = qty * new_div_rate
             year_income += income
@@ -587,3 +614,31 @@ def get_all_expenses():
     except Exception as e:
         print(f"Error recuperando gastos: {e}")
         return []
+
+# --- GESTIÓN DE CONFIGURACIÓN ---
+
+def get_setting(key, default=None):
+    """Obtiene un valor de la tabla settings."""
+    try:
+        conn = sqlite3.connect(DB_PATH)
+        cursor = conn.cursor()
+        cursor.execute("SELECT value FROM settings WHERE key = ?", (key,))
+        row = cursor.fetchone()
+        conn.close()
+        return row[0] if row else default
+    except Exception as e:
+        print(f"Error leyendo setting {key}: {e}")
+        return default
+
+def update_setting(key, value):
+    """Actualiza o inserta un valor en la tabla settings."""
+    try:
+        conn = sqlite3.connect(DB_PATH)
+        cursor = conn.cursor()
+        cursor.execute("INSERT OR REPLACE INTO settings (key, value) VALUES (?, ?)", (key, str(value)))
+        conn.commit()
+        conn.close()
+        return True
+    except Exception as e:
+        print(f"Error actualizando setting {key}: {e}")
+        return False

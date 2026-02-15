@@ -7,8 +7,13 @@ import psutil
 import datetime as dt
 from datetime import datetime
 from telegram import Update, Bot
-from telegram.ext import ApplicationBuilder, ContextTypes, CommandHandler, MessageHandler, filters
-from portfolio_engine import process_csv, init_db, get_portfolio_summary, add_expense, remove_expense, get_all_expenses
+from telegram.ext import ApplicationBuilder, ContextTypes, CommandHandler, MessageHandler, filters, CallbackQueryHandler
+import csv
+import i18n
+from portfolio_engine import (
+    get_portfolio_summary, process_csv, add_expense, get_all_expenses, 
+    remove_expense, get_fx_rates, get_setting, update_setting
+)
 from swarm import SwarmEngine
 import config
 
@@ -46,33 +51,56 @@ def auth_required(func):
         return await func(update, context, *args, **kwargs)
     return wrapper
 
+def get_user_lang(update: Update):
+    """Obtiene el idioma preferido del usuario."""
+    return get_setting('language', 'en')
+
 @auth_required
 async def start(update: Update, context: ContextTypes.DEFAULT_TYPE):
-    global LAST_CHAT_ID
-    user = update.effective_user
-    LAST_CHAT_ID = update.effective_chat.id
-    
+    """Muestra el menú principal."""
+    lang = get_user_lang(update)
     msg = (
-        f"👋 ¡Hola {user.first_name}!\n\n"
-        "🤖 **Comandos del Enjambre:**\n"
-        "📊 `/status` - Resumen rápido de cartera.\n"
-        "🔍 `/audit <ticker>` - Telemetría detallada de un activo.\n"
-        "🍖 `/hambre` - Oportunidades de compra.\n"
-        "🚨 `/alertas` - Auditoría de riesgos.\n"
-        "🎯 `/metas` - Progreso de objetivos dinámica.\n"
-        "💸 `/gasto` - Configurar gastos mensuales.\n"
-        "🛡️ `/paga <nombre>` - Plan de cobertura de pasivos.\n"
-        "🏠 `/hipoteca` - Comparativa Arbitraje vs Hipoteca.\n"
-        "❄️ `/bolanieve` - Gamificación de independencia.\n"
-        "🧙 `/proyectar [años]` - Simulación de crecimiento.\n"
-        "🔥 `/recesion [on/off]` - Stress test de dividendos.\n"
-        "📸 `/foto` - Captura del Dashboard real.\n"
-        "💾 `/backup` - Copia de la base de datos.\n"
-        "� `/logs` - Últimas líneas del log del sistema.\n"
-        "🏓 `/ping` - Verificar latencia.\n\n"
-        "📂 **Actualización:** Sube un CSV para sincronizar cartera."
+        f"{i18n.get_text('start_welcome', lang)}\n\n"
+        f"{i18n.get_text('cmd_status', lang)}\n"
+        f"{i18n.get_text('cmd_hunger', lang)}\n"
+        f"{i18n.get_text('cmd_alerts', lang)}\n"
+        f"{i18n.get_text('cmd_snowball', lang)}\n"
+        f"{i18n.get_text('cmd_project', lang)}\n"
+        f"{i18n.get_text('cmd_recession', lang)}\n"
+        f"{i18n.get_text('cmd_charts', lang)}\n"
+        f"{i18n.get_text('cmd_calendar', lang)}\n"
+        f"{i18n.get_text('cmd_glossary', lang)}\n"
+        f"{i18n.get_text('cmd_rebalance', lang)}\n"
+        f"{i18n.get_text('cmd_freedom', lang)}\n"
+        f"{i18n.get_text('cmd_language', lang)}\n\n"
+        "📸 `/foto` - REAL Dashboard Snapshot.\n"
+        "💾 `/backup` - Database backup.\n"
     )
-    await update.effective_message.reply_text(msg, parse_mode='Markdown')
+    await update.message.reply_text(msg, parse_mode='Markdown')
+
+@auth_required
+async def set_language(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    """Muestra botones para elegir idioma."""
+    from telegram import InlineKeyboardButton, InlineKeyboardMarkup
+    keyboard = [
+        [
+            InlineKeyboardButton("English 🇺🇸", callback_data='lang_en'),
+            InlineKeyboardButton("Español 🇪🇸", callback_data='lang_es'),
+        ]
+    ]
+    reply_markup = InlineKeyboardMarkup(keyboard)
+    await update.message.reply_text("Please choose your language / Por favor elige tu idioma:", reply_markup=reply_markup)
+
+async def language_button(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    """Procesa la elección de idioma."""
+    query = update.callback_query
+    await query.answer()
+    
+    lang = 'en' if query.data == 'lang_en' else 'es'
+    update_setting('language', lang)
+    
+    msg = i18n.get_text('msg_lang_selected', lang)
+    await query.edit_message_text(text=msg)
 
 @auth_required
 async def recesion(update: Update, context: ContextTypes.DEFAULT_TYPE):
@@ -130,6 +158,12 @@ async def recesion(update: Update, context: ContextTypes.DEFAULT_TYPE):
         SYSTEM_SYNCING = False
 
 
+def escape_md(text):
+    """Escapa caracteres especiales para Markdown V1 de Telegram."""
+    if not text: return ""
+    # En Markdown V1 de Telegram, los caracteres problemáticos son principalmente _ * ` [
+    return str(text).replace("_", "\\_").replace("*", "\\*").replace("`", "\\`").replace("[", "\\[")
+
 async def send_agent_details(ticker, status_msg=None):
     """Envía un reporte detallado de un agente específico (accionado por click)."""
     global LAST_CHAT_ID, SYSTEM_SYNCING
@@ -144,7 +178,7 @@ async def send_agent_details(ticker, status_msg=None):
         if not status_msg:
             status_msg = await bot.send_message(
                 chat_id=chat_id, 
-                text=f"🕵️‍♂️ **Consultando telemetría de {ticker}...**", 
+                text=f"🕵️‍♂️ **Consultando telemetría de {escape_md(ticker)}...**", 
                 parse_mode='Markdown'
             )
 
@@ -165,20 +199,26 @@ async def send_agent_details(ticker, status_msg=None):
             icon_health = "💚" if agent_data.health == "ROBUST" else "💛" if agent_data.health == "NEUTRAL" else "🤒"
             icon_val = "💎" if agent_data.valuation == "UNDERVALUED" else "⚖️" if agent_data.valuation == "FAIR" else "🛑"
             
+            safe_ticker = escape_md(ticker)
+            safe_sector = escape_md(agent_data.sector)
+            safe_health = escape_md(agent_data.health)
+            safe_val = escape_md(agent_data.valuation)
+            safe_opp = escape_md(agent_data.opportunity)
+            
             msg = (
-                f"🕵️‍♂️ **Reporte de Agente: {ticker}**\n\n"
+                f"🕵️‍♂️ **Reporte de Agente: {safe_ticker}**\n\n"
                 f"**Estado Vital**\n"
-                f"Salud: {agent_data.health} {icon_health}\n"
-                f"Valuación: {agent_data.valuation} {icon_val}\n"
-                f"Oportunidad: {agent_data.opportunity}\n\n"
+                f"Salud: {safe_health} {icon_health}\n"
+                f"Valuación: {safe_val} {icon_val}\n"
+                f"🎯 Oportunidad: {safe_opp}\n\n"
                 
                 f"**Métricas Clave**\n"
                 f"💰 Peso: {agent_data.weight:.1f}%\n"
-                f"� YoC Real: {agent_data.yoc:.2f}% 📈\n"
-                f"�📊 Yield: {(agent_data.info.get('dividendYield',0)*100):.2f}%\n"
-                f"📅 Yield 5y: {(agent_data.info.get('fiveYearAvgDividendYield',0) or 0):.2f}%\n"
+                f"📈 YoC Real: {agent_data.yoc:.2f}% 📈\n"
+                f"📊 Yield: {(agent_data.info.get('dividendYield',0)*100):.2f}%\n"
+                f"📅 Yield 5y: {(agent_data.info.get('fiveYearAvgDividendYield',0)*100):.2f}%\n"
                 f"💸 Payout: {(agent_data.info.get('payoutRatio',0)*100):.0f}%\n"
-                f"Sector: {agent_data.sector}\n"
+                f"🏭 Sector: {safe_sector}\n"
             )
             
             await bot.edit_message_text(
@@ -333,7 +373,28 @@ async def alertas(update: Update, context: ContextTypes.DEFAULT_TYPE):
         if not alerts:
             await status_msg.edit_text("✅ Cartera saludable. Todos los agentes con Score >= 7.", parse_mode='Markdown')
         else:
-            await status_msg.edit_text("🚨 **Auditoría de Riesgos (Peor a Mejor Score)**\n\n" + "\n".join(alerts), parse_mode='Markdown')
+            header = "🚨 **Auditoría de Riesgos (Peor a Mejor Score)**\n\n"
+            messages = []
+            current_msg = header
+            
+            for alert in alerts:
+                if len(current_msg) + len(alert) + 5 > 4000:
+                    messages.append(current_msg)
+                    current_msg = alert + "\n"
+                else:
+                    current_msg += alert + "\n"
+            
+            if current_msg:
+                messages.append(current_msg)
+                
+            for i, msg_text in enumerate(messages):
+                try:
+                    if i == 0:
+                        await status_msg.edit_text(msg_text, parse_mode='Markdown')
+                    else:
+                        await update.effective_message.reply_text(msg_text, parse_mode='Markdown')
+                except Exception as e:
+                    print(f"Error sending alert chunk {i}: {e}")
     finally:
         SYSTEM_SYNCING = False
 
@@ -589,7 +650,8 @@ async def gasto(update: Update, context: ContextTypes.DEFAULT_TYPE):
 @auth_required
 async def rebalanceo(update: Update, context: ContextTypes.DEFAULT_TYPE):
     """Analiza la cartera y sugiere ajustes estratégicos."""
-    status_msg = await update.effective_message.reply_text("⚖️ **Calculando estrategia de rebalanceo...**", parse_mode='Markdown')
+    lang = get_user_lang(update)
+    status_msg = await update.effective_message.reply_text(i18n.get_text('msg_rebalance_calc', lang), parse_mode='Markdown')
     
     from portfolio_engine import get_portfolio_summary
     from swarm import SwarmEngine
@@ -598,11 +660,54 @@ async def rebalanceo(update: Update, context: ContextTypes.DEFAULT_TYPE):
     if not summary:
         await status_msg.edit_text("❌ No se pudo obtener el resumen de la cartera.")
         return
-        
+
+    # Usar SwarmEngine para lógica de rebalanceo
     swarm = SwarmEngine(summary)
+    report = swarm.get_intelligence_report()
+    
+    # 1. Análisis de Diversificación (Sectores > 25%)
+    risks = report['sector_risks']
+    if risks:
+        advice = "⚠️ **Riesgo de Concentración Detectado**\n"
+        advice += f"Sectores > 25%: {', '.join(risks)}\n"
+        advice += "💡 **Sugerencia:** Evita comprar más en estos sectores. Busca diversificar en sectores infraponderados."
+    else:
+        advice = "✅ **Diversificación Saludable**\nNingún sector supera el 25% de peso."
+
+    # 2. Análisis de Dependencia de Ingresos (Top 1 > 15%)
+    # Calcular % de ingresos por ticker
+    income_weights = []
+    total_income = summary['annual_dividend']
+    for agent in swarm.agents:
+        agent_income = agent.qty * (agent.info.get('dividendYield', 0) * agent.current_price)
+        weight = (agent_income / total_income) * 100
+        income_weights.append((agent.ticker, weight))
+    
+    income_weights.sort(key=lambda x: x[1], reverse=True)
+    top_payer = income_weights[0]
+    
+    advice += "\n\n💰 **Estructura de Ingresos**\n"
+    if top_payer[1] > 15.0:
+        advice += f"⚠️ Alta dependencia de **{top_payer[0]}** ({top_payer[1]:.1f}% de tus rentas).\n"
+        advice += "💡 **Sugerencia:** Si esta empresa recorta dividendo, tu renta sufrirá. Refuerza otras posiciones."
+    else:
+        advice += f"✅ Ingresos equilibrados. Mayor pagador: {top_payer[0]} ({top_payer[1]:.1f}%)."
+
+    # 3. Oportunidades de Rebalanceo (Vender Sobrevaloradas -> Comprar Infravaloradas)
+    overvalued = [a.ticker for a in swarm.agents if a.valuation == "OVERVALUED"]
+    undervalued = [a.ticker for a in swarm.agents if a.valuation == "UNDERVALUED" and a.health == "ROBUST"]
+    
+    advice += "\n\n🔄 **Ideas de Rotación Táctica (Simple)**\n"
+    if overvalued and undervalued:
+        advice += f"📉 Considerar venta: {', '.join(overvalued[:3])}\n"
+        advice += f"📈 Posible entrada: {', '.join(undervalued[:3])}"
+    else:
+        advice += "No hay oportunidades de arbitraje obvias."
+
+    # --- SWARM STRATEGY (Advanced) ---
     strategy = swarm.get_rebalancing_strategy()
     
-    msg = "⚖️ **ASISTENTE DE REBALANCEO ESTRATÉGICO**\n\n"
+    msg = advice + "\n\n" + "⚖️ **ASISTENTE DE REBALANCEO ESTRATÉGICO**\n\n"
     
     # 1. Alertas de Pie
     if strategy['pie_alerts']:
@@ -644,6 +749,172 @@ async def rebalanceo(update: Update, context: ContextTypes.DEFAULT_TYPE):
     if not strategy['pie_alerts'] and not strategy['priority_buys'] and not strategy['buys'] and not strategy['sells']:
         msg += "🛡️ **EQUILIBRIO PERFECTO:** Tu cartera está bien balanceada según los criterios actuales.\n"
 
+    await status_msg.edit_text(msg, parse_mode='Markdown')
+
+@auth_required
+async def glosario(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    """Explica los términos financieros usados."""
+    msg = (
+        "📚 **Glosario del Inversor de Dividendos**\n\n"
+        "1. **Yield (Rentabilidad por Dividendo):**\n"
+        "   _Pago Anual / Precio Actual_. Es el interés que te paga la acción a precios de hoy.\n"
+        "   🔵 Bajo (<3%) | 🟢 Medio (3-6%) | 🟡 Alto (>6%)\n\n"
+
+        "2. **YoC (Yield on Cost):**\n"
+        "   _Pago Anual / Tu Precio de Compra_. Es tu rentabilidad **personal**. Si compraste barato y subieron el dividendo, tu YoC será altísimo.\n\n"
+
+        "3. **Payout Ratio:**\n"
+        "   _% de Beneficios usados para pagar dividendos_. \n"
+        "   - **<60%**: Seguro y sostenible.\n"
+        "   - **>90%**: Peligroso (riesgo de recorte).\n"
+        "   - **REITs**: Normal tener >90% por ley.\n\n"
+
+        "4. **Health Score (0-10):**\n"
+        "   Nota de calidad del enjambre. Penaliza deuda alta, payout excesivo o falta de crecimiento.\n"
+        "   💚 **Robusto (>8.5)** | 🤒 **Alerta (<4.5)**\n\n"
+
+        "5. **Free Cash Flow (FCF):**\n"
+        "   El dinero real que le queda a la empresa tras pagar todo. **Los dividendos se pagan con FCF, no con Beneficio Contable.**\n\n"
+
+        "6. **CAGR:**\n"
+        "   Ritmo anual de crecimiento. Un dividendo que crece al 10% anual duplica tu renta cada ~7 años.\n\n"
+
+        "7. **Valoración:**\n"
+        "   - 💎 **Infravalorada:** El Yield actual es mayor que su media histórica de 5 años. (Está barata).\n"
+        "   - 🛑 **Sobrevalorada:** El Yield actual es menor que su media. (Está cara).\n\n"
+
+        "🐝 **Métricas del Enjambre (Dashboard)**\n\n"
+        
+        "1. **Health Matrix (🏥):**\n"
+        "   Semáforo de Calidad. Prioriza seguridad del dividendo.\n"
+        "   - 💚 **Robusto:** Sin deudas peligrosas, cash flow sano y crecimiento.\n"
+        "   - 🤒 **Alerta:** Peligro de recorte o deterioro grave.\n\n"
+
+        "2. **Yield Matrix (💰):**\n"
+        "   Mapa de Calor de Rentas.\n"
+        "   - 🟦 **Azul:** Crecimiento (<3%). Típico de Visa, Apple.\n"
+        "   - 🟩 **Verde/Cian:** Core (3-6%). Típico de Coca-Cola, JNJ.\n"
+        "   - 🟨 **Dorado:** Alto Yield (>6%). Típico de REITs, BDCs.\n\n"
+
+        "3. **Valuation Matrix (💎):**\n"
+        "   Detector de Oportunidades.\n"
+        "   - 🟦 **Cian:** ¡Ganga! (Infravalorada).\n"
+        "   - ⬛ **Gris:** Precio Justo (Fair Value).\n"
+        "   - 🟪 **Magenta:** Cara (Sobrevalorada).\n\n"
+
+        "👀 **Iconografía**\n"
+        "   🏭 **Sector:** Industria (Diversificación).\n"
+        "   🎯 **Oportunidad:** Veredicto táctico (Buy/Hold/Sell).\n"
+        "   ⚡ **Rayo:** Sentimiento de mercado bajista.\n"
+        "   👑/A **Aristócrata:** +25 años subiendo dividendo."
+    )
+    await update.effective_message.reply_text(msg, parse_mode='Markdown')
+
+@auth_required
+async def graficos(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    """Genera y envía informes visuales de la cartera."""
+    try:
+        from reporting_engine import generate_sector_pie_chart, generate_health_bar_chart, generate_dividend_dist_chart
+    except ImportError:
+        await update.effective_message.reply_text("❌ Error: Librerías gráficas (matplotlib/seaborn) no instaladas.")
+        return
+
+    status_msg = await update.effective_message.reply_text("🎨 **Generando Inteligencia Visual...**\n_Esto puede tardar unos segundos._", parse_mode='Markdown')
+
+    summary = get_portfolio_summary()
+    if not summary:
+        await status_msg.edit_text("❌ Error obteniendo datos de cartera.")
+        return
+
+    swarm = SwarmEngine(summary)
+    
+    try:
+        # 1. Gráfico de Sectores
+        buf_sector = generate_sector_pie_chart(swarm.agents)
+        await context.bot.send_photo(chat_id=update.effective_chat.id, photo=buf_sector, caption="📊 **Diversificación por Sector**")
+        buf_sector.close()
+
+        # 2. Gráfico de Salud
+        buf_health = generate_health_bar_chart(swarm.agents)
+        await context.bot.send_photo(chat_id=update.effective_chat.id, photo=buf_health, caption="🏥 **Estado de Salud del Enjambre**")
+        buf_health.close()
+
+        # 3. Gráfico de Dividendos
+        buf_yield = generate_dividend_dist_chart(swarm.agents)
+        await context.bot.send_photo(chat_id=update.effective_chat.id, photo=buf_yield, caption="💰 **Distribución de Rentabilidad (Yield)**")
+        buf_yield.close()
+
+        await status_msg.delete()
+
+    except Exception as e:
+        await status_msg.edit_text(f"❌ Error generando gráficos: {str(e)}")
+
+@auth_required
+async def calendario(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    """Muestra los próximos eventos de dividendos (Ex-Date y Pay-Date)."""
+    lang = get_user_lang(update)
+    status_msg = await update.effective_message.reply_text(i18n.get_text('msg_calendar_agenda', lang), parse_mode='Markdown')
+    
+    summary = get_portfolio_summary()
+    if not summary:
+        await status_msg.edit_text(i18n.get_text('msg_error_data', lang))
+        return
+
+    import time
+    from datetime import datetime
+    now_ts = time.time()
+    events = []
+
+    for pos in summary.get('positions', []):
+        ticker = pos.get('ticker')
+        info = pos.get('info', {})
+        qty = pos.get('quantity', 0)
+        last_div_eur = info.get('lastDividendValueEUR', 0)
+        est_payment = qty * last_div_eur
+        
+        # 1. Ex-Date (Fecha límite compra)
+        ex_ts = info.get('exDividendDate')
+        if ex_ts and ex_ts > now_ts:
+            events.append({
+                'ts': ex_ts,
+                'ticker': ticker,
+                'type': 'EX',
+                'desc': 'Ex-Date (Deadline)',
+                'amount': est_payment
+            })
+            
+        # 2. Pay-Date (Día de cobro)
+        pay_ts = info.get('dividendDate')
+        if pay_ts and pay_ts > now_ts:
+            events.append({
+                'ts': pay_ts,
+                'ticker': ticker,
+                'type': 'PAY',
+                'desc': 'Pay-Date (Arrival)',
+                'amount': est_payment
+            })
+            
+    events.sort(key=lambda x: x['ts'])
+    
+    if not events:
+        await status_msg.edit_text(i18n.get_text('msg_calendar_no_events', lang), parse_mode='Markdown')
+        return
+
+    msg = i18n.get_text('msg_calendar_title', lang)
+    for e in events[:10]: # Top 10 próximos
+        date_str = datetime.fromtimestamp(e['ts']).strftime('%d/%m/%Y')
+        icon = "🗓️" if e['type'] == 'EX' else "💰"
+        # Negrita para el ticker
+        safe_ticker = escape_md(e['ticker']) 
+        
+        # Calcular importe estimado
+        est_amount_str = ""
+        if e['amount'] > 0:
+            est_amount_str = f" (~€{e['amount']:.2f})"
+            
+        msg += f"{icon} **{date_str}** - {safe_ticker}{est_amount_str}\n_{e['desc']}_\n\n"
+        
+    msg += i18n.get_text('msg_calendar_footer', lang)
     await status_msg.edit_text(msg, parse_mode='Markdown')
 
 @auth_required
@@ -964,23 +1235,38 @@ def run_bot(in_thread=False):
     # Handlers
     app.add_handler(CommandHandler("start", start))
     app.add_handler(CommandHandler("help", start))
+    app.add_handler(CommandHandler("language", set_language))
+    app.add_handler(CallbackQueryHandler(language_button, pattern="^lang_"))
+
+    # Portfolio & Data
     app.add_handler(CommandHandler("status", status))
-    app.add_handler(CommandHandler("hambre", hambre))
-    app.add_handler(CommandHandler("alertas", alertas))
-    app.add_handler(CommandHandler("bolanieve", bolanieve))
-    app.add_handler(CommandHandler("proyectar", proyectar))
-    app.add_handler(CommandHandler("recesion", recesion))
-    app.add_handler(CommandHandler("estres", estres))
-    app.add_handler(CommandHandler("foto", request_photo))
+    app.add_handler(CommandHandler("hunger", hambre))
+    app.add_handler(CommandHandler("alerts", alertas))
+    app.add_handler(CommandHandler("snowball", bolanieve))
+    app.add_handler(CommandHandler("project", proyectar))
+    app.add_handler(CommandHandler("recession", recesion))
+    app.add_handler(CommandHandler("stress", estres))
+    app.add_handler(CommandHandler("glossary", glosario))
+    app.add_handler(CommandHandler("charts", graficos))
+    app.add_handler(CommandHandler("calendar", calendario))
+    app.add_handler(CommandHandler("photo", request_photo))
     app.add_handler(CommandHandler("backup", backup))
     app.add_handler(CommandHandler("audit", audit))
-    app.add_handler(CommandHandler("metas", metas))
-    app.add_handler(CommandHandler("gasto", gasto))
-    app.add_handler(CommandHandler("paga", paga))
-    app.add_handler(CommandHandler("rebalanceo", rebalanceo))
-    app.add_handler(CommandHandler("libertad", libertad))
-    app.add_handler(CommandHandler("hipoteca", hipoteca))
+    app.add_handler(CommandHandler("goals", metas))
+    app.add_handler(CommandHandler("costs", gasto))
+    app.add_handler(CommandHandler("payout", paga))
+    app.add_handler(CommandHandler("rebalance", rebalanceo))
+    app.add_handler(CommandHandler("freedom", libertad))
+    app.add_handler(CommandHandler("mortgage", hipoteca))
     app.add_handler(CommandHandler("news", news))
+    
+    # Backward compatibility aliases (Optional, but keeping for now as requested 'renombrar')
+    # If the user wants ONLY English, I should remove these. 
+    # But usually, it's safer to add them as well.
+    app.add_handler(CommandHandler("hambre", hambre))
+    app.add_handler(CommandHandler("alertas", alertas))
+    app.add_handler(CommandHandler("calendario", calendario))
+    app.add_handler(CommandHandler("rebalanceo", rebalanceo))
     app.add_handler(CommandHandler("logs", get_logs))
     app.add_handler(CommandHandler("ping", ping))
     

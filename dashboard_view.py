@@ -132,14 +132,44 @@ class GridCell:
         pass
 
     def draw(self, screen, highlight=False, projection_mode=False, stress_mode=False):
-        # Background
+        # Background Logic based on VIEW_MODE
         color = self.base_color
+        
         if projection_mode:
+            # Logic for Projection Mode (Overrides View Mode)
             if stress_mode:
-                if self.health in ["WEAK", "ALERT"]: color = C_ALERT # Bright Red for weak in stress
-                else: color = (50, 20, 20) # Darker Red tint for others in stress
+                if self.health in ["WEAK", "ALERT"]: color = C_ALERT 
+                else: color = (50, 20, 20) 
             else:
-                color = (0, 50, 50) # Cyan tint base for growth
+                color = (0, 50, 50) 
+        else:
+            # Logic for Swarm View Modes
+            if VIEW_MODE == 1: # YIELD MATRIX (Heatmap)
+                # Yield 0% -> Blue (0, 0, 50)
+                # Yield 3% -> Cyan (0, 100, 100)
+                # Yield 6% -> Yellow (200, 200, 0)
+                # Yield 10%+ -> Gold/White (255, 215, 0)
+                dy = self.agent.info.get('dividendYield', 0)
+                if dy <= 0.03:
+                    factor = dy / 0.03
+                    color = (0, int(100*factor), int(50 + 50*factor))
+                elif dy <= 0.06:
+                    factor = (dy - 0.03) / 0.03
+                    color = (int(200*factor), int(100 + 100*factor), int(100 - 100*factor))
+                else:
+                    color = (255, 215, 0) # Rich Gold
+                    
+            elif VIEW_MODE == 2: # VALUATION MATRIX
+                if self.valuation == "UNDERVALUED":
+                    color = (0, 100, 100) # Cyan
+                elif self.valuation == "PRIORITY_BUY":
+                    color = (0, 180, 180) # Bright Cyan
+                elif self.valuation == "OVERVALUED":
+                    color = (180, 0, 180) # Magenta
+                else:
+                    color = (50, 50, 50) # Grey (Fair)
+            
+            # Mode 0 is default (Health), uses self.base_color calculated in __init__
         
         # Highlight effect
         if highlight:
@@ -279,7 +309,20 @@ def draw_left_panel(screen, data, proj_data):
     t_rect = title_surf.get_rect(center=(PANEL_WIDTH // 2, curr_y + 5))
     screen.blit(title_surf, t_rect)
     
-    matrix_surf = FONTS['tiny'].render("MATRIX SYSTEM", True, C_TEXT_DIM)
+    # Dynamic Mode Label
+    mode_name = "MATRIX SYSTEM"
+    mode_color = C_TEXT_DIM
+    
+    if VIEW_MODE == 0:
+        mode_name = "HEALTH MATRIX"
+    elif VIEW_MODE == 1:
+        mode_name = "YIELD MATRIX"
+        mode_color = (255, 215, 0) # Gold
+    elif VIEW_MODE == 2:
+        mode_name = "VALUATION MATRIX"
+        mode_color = (0, 200, 200) # Cyan
+
+    matrix_surf = FONTS['tiny'].render(mode_name, True, mode_color)
     m_rect = matrix_surf.get_rect(center=(PANEL_WIDTH // 2, curr_y + 16))
     screen.blit(matrix_surf, m_rect)
     curr_y += 30
@@ -435,21 +478,46 @@ def draw_legend_panel(screen, x_start: int, y_start: int):
     
     y = y_start + 5
     
-    title = FONTS['tiny'].render("LEYENDA SALUD", True, C_TEXT_DIM)
+    # Configuración de Leyenda según VIEW_MODE
+    title_text = "LEYENDA"
+    sub_text = ""
+    items = []
+    
+    if VIEW_MODE == 1: # YIELD
+        title_text = "TASA DE DIVIDENDO"
+        sub_text = "(Heatmap: Azul -> Dorado)"
+        items = [
+            ("ALTO YIELD", "> 6.0%", (255, 215, 0)),
+            ("MEDIO", "3% - 6%", (100, 150, 50)),
+            ("BAJO", "< 3.0%", (0, 50, 100))
+        ]
+    elif VIEW_MODE == 2: # VALUATION
+        title_text = "VALORACIÓN"
+        sub_text = "(Según Media 5 Años)"
+        items = [
+            ("GANGA", "Infravalorada", (0, 180, 180)),
+            ("JUSTO", "Precio Razonable", (50, 50, 50)),
+            ("CARO", "Sobrevalorada", (180, 0, 180))
+        ]
+    else: # HEALTH (Default)
+        title_text = "SALUD FINANCIERA"
+        sub_text = "(REITs: Umbrales Flexibles)"
+        items = [
+            ("ROBUSTO", "> 8.5", (30, 130, 70)),
+            ("ESTABLE", "> 6.5", (60, 110, 60)),
+            ("VIGILAR", "4.5-6.5", (130, 120, 30)),
+            ("ALERTA", "< 4.5", (100, 30, 20))
+        ]
+
+    # Render Title
+    title = FONTS['tiny'].render(title_text, True, C_TEXT_DIM)
     screen.blit(title, (x_start, y))
     y += 12
     
-    sub = FONTS['tiny'].render("(REITs: Umbrales Flexibles)", True, C_TEXT_DIM)
-    screen.blit(sub, (x_start, y))
-    y += 14
-    
-    # Items based on health_score ranges
-    items = [
-        ("ROBUSTO", "> 8.5", (30, 130, 70)),
-        ("ESTABLE", "> 6.5", (60, 110, 60)),
-        ("VIGILAR", "4.5-6.5", (130, 120, 30)),
-        ("ALERTA", "< 4.5", (100, 30, 20))
-    ]
+    if sub_text:
+        sub = FONTS['tiny'].render(sub_text, True, C_TEXT_DIM)
+        screen.blit(sub, (x_start, y))
+        y += 14
     
     box_size = 9
     
@@ -468,6 +536,7 @@ def draw_legend_panel(screen, x_start: int, y_start: int):
 GRID_SYSTEM = None
 LAST_DATA_UPDATE = None
 SELECTED_TICKER = None # Persistencia de selección para touch
+VIEW_MODE = 0 # 0=Health, 1=Yield, 2=Valuation
 
 def init_display():
     pygame.init()
@@ -485,7 +554,7 @@ def init_display():
     return screen
 
 def draw_dashboard(screen, data, event_list=None):
-    global GRID_SYSTEM, LAST_DATA_UPDATE, SELECTED_TICKER
+    global GRID_SYSTEM, LAST_DATA_UPDATE, SELECTED_TICKER, VIEW_MODE
 
     action_ticker = None
     mouse_pos = pygame.mouse.get_pos()
@@ -549,9 +618,16 @@ def draw_dashboard(screen, data, event_list=None):
                         SELECTED_TICKER = hover_cell.ticker
                 # Prioridad 3: Deseleccionar si clicas en el panel (fara de botones)
                 elif not grid_rect.collidepoint(mouse_pos):
-                    # Clic en el área del logo/título limpia selección
+                    # Clic en el área del logo/título
                     if mouse_pos[1] < 120:
                         SELECTED_TICKER = None
+                        # Si hay proyección, la cancelamos
+                        if is_proj:
+                             action_ticker = "__RESET_PROJ__"
+                        else:
+                             # Si NO hay proyección, cambiamos el modo de vista (Cyclic)
+                             VIEW_MODE = (VIEW_MODE + 1) % 3
+                             
 
     pygame.display.flip()
     return action_ticker
